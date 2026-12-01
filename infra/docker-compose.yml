@@ -1,0 +1,51 @@
+# Infrastructure de l'atelier : registre Docker privé + Jenkins préconfiguré.
+# Lancement (depuis la racine du projet) : docker compose -f infra/docker-compose.yml up -d --build
+#   Jenkins  : http://localhost:8081  (8080 est déjà utilisé par Oracle sur ce poste)
+#   Registre : localhost:5000         (authentification htpasswd)
+name: devops
+
+services:
+
+  registry:
+    image: registry:2
+    container_name: registry
+    ports:
+      - "5000:5000"
+    environment:
+      REGISTRY_AUTH: htpasswd
+      REGISTRY_AUTH_HTPASSWD_REALM: "Registre prive DevOps"
+      REGISTRY_AUTH_HTPASSWD_PATH: /auth/htpasswd
+    volumes:
+      - ./registry/htpasswd:/auth/htpasswd:ro
+      - registry_data:/var/lib/registry
+    restart: unless-stopped
+
+  jenkins:
+    build: ./jenkins
+    image: jenkins-devops
+    container_name: jenkins
+    # root : nécessaire pour utiliser /var/run/docker.sock dans cet atelier
+    user: root
+    ports:
+      - "127.0.0.1:8081:8080"
+    environment:
+      JAVA_OPTS: >-
+        -Djenkins.install.runSetupWizard=false
+        -Dhudson.plugins.git.GitSCM.ALLOW_LOCAL_CHECKOUT=true
+      # Identifiants du registre, injectés dans les Credentials Jenkins au démarrage
+      REGISTRY_USER: ${REGISTRY_USER}
+      REGISTRY_PASSWORD: ${REGISTRY_PASSWORD}
+    volumes:
+      - jenkins_home:/var/jenkins_home
+      - maven_repo:/root/.m2
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Dépôt Git du projet, lu par le job Jenkins (file:///src)
+      - ..:/src:ro
+    depends_on:
+      - registry
+    restart: unless-stopped
+
+volumes:
+  registry_data:
+  jenkins_home:
+  maven_repo:
