@@ -1,6 +1,0 @@
-workflow-aggregator
-pipeline-stage-view
-git
-credentials
-credentials-binding
-junit

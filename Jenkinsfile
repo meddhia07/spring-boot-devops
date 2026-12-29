@@ -1,158 +1,180 @@
 // =====================================================================
-//  Atelier 4 - Automatisation du processus CD avec Jenkinsfile
-//  Pipeline : Git -> Build & Test Maven -> Docker Build -> Docker Push
-//             -> Déploiement MySQL -> Déploiement backend-app -> Vérification
+//  Pipeline CI/CD complet - Projet DevOps (Mohamed Dhia Rached)
+//  Declenchement : webhook GitHub (a chaque git push)
+//  Git -> Build Maven -> Tests unitaires -> SonarQube (+ Quality Gate)
+//      -> Build images Docker (backend + frontend) -> Push Docker Hub
+//      -> Deploiement Kubernetes automatique (dossier k8s/) -> Verification -> Test
 // =====================================================================
 pipeline {
     agent any
 
+    // Lance le pipeline a chaque push sur GitHub (webhook)
+    triggers {
+        githubPush()
+    }
+
     environment {
-        // Credentials Jenkins de type "Username with password" (ID : registry-credentials)
-        // Jenkins crée automatiquement DOCKER_CREDS_USR et DOCKER_CREDS_PSW (masqués dans les logs).
-        DOCKER_CREDS   = credentials('registry-credentials')
-
-        // Registre Docker privé (conteneur registry:2 avec authentification)
-        REGISTRY       = 'localhost:5000'
-
-        IMAGE_NAME     = 'backend-app'
-        IMAGE_TAG      = 'latest'
-
-        DOCKER_NETWORK = 'devops-net'
-        MYSQL_DB       = 'devopsdb'
-        MYSQL_PASSWORD = 'root'
+        // Credentials Jenkins "Username with password" : compte Docker Hub + access token
+        DOCKERHUB  = credentials('dockerhub-credentials')
+        // Credentials Jenkins "Secret text" : token SonarQube
+        SONAR_TOKEN = credentials('sonar-token')
+        SONAR_URL  = 'http://sonarqube:9000'
+        TAG        = "${env.BUILD_NUMBER}"
+        NAMESPACE  = 'devops'
     }
 
     stages {
 
-        // ---------------------------------------------------------------
+        // 1. Recuperer le code depuis GitHub
         stage('Checkout Git') {
             steps {
-                // Récupère le code du dépôt Git configuré dans le job (Pipeline script from SCM)
                 checkout scm
+                sh 'git log -1 --pretty="Commit %h par %an : %s"'
             }
         }
 
-        // ---------------------------------------------------------------
-        stage('Build & Test Maven') {
+        // 2. Compiler le backend Spring Boot
+        stage('Build Maven') {
             steps {
-                // Compile, lance les tests unitaires et produit target/backend-app.jar
-                sh 'mvn clean package'
-            }
-            post {
-                always {
-                    junit allowEmptyResults: true, testResults: 'target/surefire-reports/*.xml'
+                dir('backend') {
+                    sh 'mvn -B clean compile'
                 }
             }
         }
 
-        // ---------------------------------------------------------------
-        // 1. Création de l'image Docker : backend-app:latest
-        stage('Docker Build') {
+        // 3. Lancer les tests unitaires (JUnit, base H2 en memoire)
+        stage('Tests unitaires') {
             steps {
-                sh 'docker build -t ${IMAGE_NAME}:${IMAGE_TAG} .'
+                dir('backend') {
+                    sh 'mvn -B test'
+                }
+            }
+            post {
+                always {
+                    junit 'backend/target/surefire-reports/*.xml'
+                }
             }
         }
 
-        // ---------------------------------------------------------------
-        // 2. Publication de l'image dans le registre privé (auth via Credentials Jenkins)
-        stage('Docker Push') {
+        // 4. Analyse de la qualite du code avec SonarQube
+        stage('SonarQube') {
             steps {
-                sh '''
-                    # Image publiée dans le registre privé : localhost:5000/backend-app:latest
-                    REGISTRY_IMAGE="$REGISTRY/$IMAGE_NAME:$IMAGE_TAG"
-                    echo "$DOCKER_CREDS_PSW" | docker login "$REGISTRY" -u "$DOCKER_CREDS_USR" --password-stdin
-                    docker tag ${IMAGE_NAME}:${IMAGE_TAG} ${REGISTRY_IMAGE}
-                    docker push ${REGISTRY_IMAGE}
-                '''
+                dir('backend') {
+                    sh '''
+                        mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+                            -Dsonar.host.url=$SONAR_URL \
+                            -Dsonar.token=$SONAR_TOKEN \
+                            -Dsonar.projectKey=spring-backend \
+                            -Dsonar.projectName=spring-backend
+                    '''
+                }
             }
         }
 
-        // ---------------------------------------------------------------
-        // 3. Lancement du conteneur MySQL (nom : mysql)
-        stage('Déploiement MySQL') {
+        // 5. Quality Gate : le pipeline s'arrete si la qualite est insuffisante
+        stage('Quality Gate') {
             steps {
                 sh '''
-                    # Réseau Docker commun : backend-app joindra MySQL par son nom "mysql"
-                    docker network inspect ${DOCKER_NETWORK} > /dev/null 2>&1 || docker network create ${DOCKER_NETWORK}
-
-                    if [ -n "$(docker ps -q -f name=^mysql$)" ]; then
-                        echo "Le conteneur mysql tourne déjà"
-                    elif [ -n "$(docker ps -aq -f name=^mysql$)" ]; then
-                        echo "Le conteneur mysql existe mais est arrêté : démarrage"
-                        docker start mysql
-                    else
-                        docker run -d --name mysql \
-                            --network ${DOCKER_NETWORK} \
-                            -e MYSQL_ROOT_PASSWORD=${MYSQL_PASSWORD} \
-                            -e MYSQL_DATABASE=${MYSQL_DB} \
-                            -p 3307:3306 \
-                            -v mysql-data:/var/lib/mysql \
-                            mysql:8.0
-                    fi
-
-                    # Attente que MySQL accepte les connexions TCP (max ~2 min)
-                    for i in $(seq 1 40); do
-                        if docker exec mysql mysql -h 127.0.0.1 -uroot -p${MYSQL_PASSWORD} -e "SELECT 1" > /dev/null 2>&1; then
-                            echo "MySQL est prêt"
-                            break
-                        fi
-                        echo "Attente de MySQL... ($i)"
-                        sleep 3
+                    TASK_URL=$(grep ceTaskUrl backend/target/sonar/report-task.txt | cut -d= -f2-)
+                    for i in $(seq 1 60); do
+                        STATUS=$(curl -s -u "$SONAR_TOKEN:" "$TASK_URL" | jq -r .task.status)
+                        echo "Analyse SonarQube : $STATUS"
+                        [ "$STATUS" = "SUCCESS" ] && break
+                        [ "$STATUS" = "FAILED" ] && exit 1
+                        sleep 5
                     done
+                    GATE=$(curl -s -u "$SONAR_TOKEN:" "$SONAR_URL/api/qualitygates/project_status?projectKey=spring-backend" | jq -r .projectStatus.status)
+                    echo "Quality Gate : $GATE"
+                    [ "$GATE" = "OK" ]
                 '''
             }
         }
 
-        // ---------------------------------------------------------------
-        // 4. Déploiement du backend (nom : backend-app)
-        stage('Déploiement backend-app') {
+        // 6. Construire le jar du backend
+        stage('Package') {
+            steps {
+                dir('backend') {
+                    sh 'mvn -B package -DskipTests'
+                }
+            }
+        }
+
+        // 7. Livraison continue : construire les images Docker backend + frontend
+        stage('Build images Docker') {
             steps {
                 sh '''
-                    REGISTRY_IMAGE="$REGISTRY/$IMAGE_NAME:$IMAGE_TAG"
-
-                    # Arrêter et supprimer l'ancien conteneur s'il existe
-                    docker stop backend-app || true
-                    docker rm backend-app || true
-
-                    # Récupérer l'image publiée dans le registre (authentifié)
-                    echo "$DOCKER_CREDS_PSW" | docker login "$REGISTRY" -u "$DOCKER_CREDS_USR" --password-stdin
-                    docker pull ${REGISTRY_IMAGE}
-                    docker logout "$REGISTRY"
-
-                    # Lancer le nouveau conteneur
-                    docker run -d --name backend-app \
-                        --network ${DOCKER_NETWORK} \
-                        --restart unless-stopped \
-                        -p 8082:8082 \
-                        -e SPRING_DATASOURCE_URL="jdbc:mysql://mysql:3306/${MYSQL_DB}?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC" \
-                        -e SPRING_DATASOURCE_USERNAME=root \
-                        -e SPRING_DATASOURCE_PASSWORD=${MYSQL_PASSWORD} \
-                        ${REGISTRY_IMAGE}
+                    docker build -t $DOCKERHUB_USR/spring-backend:$TAG -t $DOCKERHUB_USR/spring-backend:latest backend
+                    docker build -t $DOCKERHUB_USR/angular-frontend:$TAG -t $DOCKERHUB_USR/angular-frontend:latest frontend
+                    docker images | grep -E "spring-backend|angular-frontend" | head -4
                 '''
             }
         }
 
-        // ---------------------------------------------------------------
-        // 5. Vérification du déploiement
-        stage('Vérification') {
+        // 8. Publier les images sur Docker Hub
+        stage('Push Docker Hub') {
             steps {
                 sh '''
-                    # Attendre le message de démarrage de Spring Boot (max ~2 min)
-                    for i in $(seq 1 40); do
-                        if docker logs backend-app 2>&1 | grep -q "Started BackendApplication"; then
-                            break
-                        fi
-                        sleep 3
-                    done
+                    echo "$DOCKERHUB_PSW" | docker login -u "$DOCKERHUB_USR" --password-stdin
+                    docker push $DOCKERHUB_USR/spring-backend:$TAG
+                    docker push $DOCKERHUB_USR/spring-backend:latest
+                    docker push $DOCKERHUB_USR/angular-frontend:$TAG
+                    docker push $DOCKERHUB_USR/angular-frontend:latest
+                    docker logout
+                '''
+            }
+        }
 
-                    echo "===== docker ps ====="
-                    docker ps
+        // 9. Deploiement continu : appliquer les manifestes du dossier k8s/
+        stage('Deploiement Kubernetes') {
+            steps {
+                sh '''
+                    rm -rf k8s-rendered && cp -r k8s k8s-rendered
+                    sed -i "s#__BACKEND_IMAGE__#$DOCKERHUB_USR/spring-backend:$TAG#"   k8s-rendered/backend-deployment.yaml
+                    sed -i "s#__FRONTEND_IMAGE__#$DOCKERHUB_USR/angular-frontend:$TAG#" k8s-rendered/frontend-deployment.yaml
 
-                    echo "===== docker logs backend-app ====="
-                    docker logs backend-app
+                    kubectl apply -f k8s-rendered/namespace.yaml
+                    kubectl apply -f k8s-rendered/
 
-                    # Échec du pipeline si le backend n'a pas démarré
-                    docker logs backend-app 2>&1 | grep -q "Started BackendApplication"
+                    kubectl rollout status deployment/mysql          -n $NAMESPACE --timeout=600s
+                    kubectl rollout status deployment/spring-backend -n $NAMESPACE --timeout=600s
+                    kubectl rollout status deployment/frontend       -n $NAMESPACE --timeout=900s
+                '''
+            }
+        }
+
+        // 10. Verifier ce qui tourne : pods, services, deployments, replicas, PV, PVC
+        stage('Verification') {
+            steps {
+                sh '''
+                    echo "===== Pods ====="                ; kubectl get pods -n $NAMESPACE -o wide
+                    echo "===== Services ====="            ; kubectl get svc -n $NAMESPACE
+                    echo "===== Deployments ====="         ; kubectl get deploy -n $NAMESPACE
+                    echo "===== ReplicaSets (replicas) =====" ; kubectl get rs -n $NAMESPACE
+                    echo "===== PV ====="                  ; kubectl get pv
+                    echo "===== PVC ====="                 ; kubectl get pvc -n $NAMESPACE
+                    echo "===== Images deployees ====="   ; kubectl get deploy -n $NAMESPACE -o jsonpath='{range .items[*]}{.metadata.name}{" -> "}{.spec.template.spec.containers[0].image}{"\\n"}{end}'
+                '''
+            }
+        }
+
+        // 11. Tester l'application depuis l'interieur du cluster
+        stage("Test de l'application") {
+            steps {
+                sh '''
+                    kubectl delete pod test-app -n $NAMESPACE --ignore-not-found
+                    kubectl run test-app -n $NAMESPACE --image=curlimages/curl:8.11.1 --restart=Never --command -- sh -c '
+                        echo "--- POST /api/products ---";
+                        curl -s -X POST http://spring-backend:8080/api/products -H "Content-Type: application/json" -d "{\\"name\\":\\"Produit build '"$TAG"'\\",\\"price\\":10}";
+                        echo; echo "--- GET /api/products ---";
+                        curl -s http://spring-backend:8080/api/products;
+                        echo; echo "--- GET /actuator/health ---";
+                        curl -s http://spring-backend:8080/actuator/health;
+                        echo; echo "--- Frontend Angular ---";
+                        curl -s http://frontend:4200/ | grep -o "<title>.*</title>"'
+                    kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/test-app -n $NAMESPACE --timeout=180s
+                    kubectl logs test-app -n $NAMESPACE | tee test-app.log
+                    kubectl delete pod test-app -n $NAMESPACE
+                    grep -q '"status":"UP"' test-app.log
                 '''
             }
         }
@@ -160,10 +182,10 @@ pipeline {
 
     post {
         success {
-            echo 'Pipeline CD terminé avec succès : mysql et backend-app sont déployés.'
+            echo 'Pipeline OK : application testee et deployee sur Kubernetes (namespace devops).'
         }
         failure {
-            echo 'Le pipeline a échoué : consulter la console Jenkins.'
+            echo 'Pipeline en echec : consulter la Console Output.'
         }
     }
 }
