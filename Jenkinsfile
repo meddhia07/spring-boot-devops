@@ -169,12 +169,18 @@ pipeline {
                         curl -s http://spring-backend:8080/api/products;
                         echo; echo "--- GET /actuator/health ---";
                         curl -s http://spring-backend:8080/actuator/health;
-                        echo; echo "--- Frontend Angular ---";
-                        curl -s http://frontend:4200/ | grep -o "<title>.*</title>"'
-                    kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/test-app -n $NAMESPACE --timeout=180s
+                        echo; echo "--- Frontend Angular (code HTTP) ---";
+                        curl -s -o /dev/null -w "frontend HTTP %{http_code}" -H "Host: localhost" http://frontend:4200/;
+                        echo'
+                    for i in $(seq 1 60); do
+                        PHASE=$(kubectl get pod test-app -n $NAMESPACE -o jsonpath='{.status.phase}')
+                        [ "$PHASE" = "Succeeded" ] || [ "$PHASE" = "Failed" ] && break
+                        sleep 3
+                    done
                     kubectl logs test-app -n $NAMESPACE | tee test-app.log
                     kubectl delete pod test-app -n $NAMESPACE
                     grep -q '"status":"UP"' test-app.log
+                    grep -q 'frontend HTTP 200' test-app.log
                 '''
             }
         }
