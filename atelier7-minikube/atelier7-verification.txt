@@ -1,0 +1,112 @@
+﻿Atelier 7 - Minikube - 2026-12-29 13:55
+
+==================== Verifications (cluster stable) ====================
+
+> minikube status
+minikube
+type: Control Plane
+host: Running
+kubelet: Running
+apiserver: Running
+kubeconfig: Configured
+
+
+
+> kubectl get nodes -o wide
+NAME       STATUS   ROLES           AGE     VERSION   INTERNAL-IP    EXTERNAL-IP   OS-IMAGE                         KERNEL-VERSION                             CONTAINER-RUNTIME
+minikube   Ready    control-plane   2m18s   v1.37.0   192.168.49.2   <none>        Debian GNU/Linux 12 (bookworm)   6.6.87.2-microsoft-standard-WSL2 (amd64)   containerd://2.3.4
+
+
+> kubectl cluster-info
+Kubernetes control plane is running at https://127.0.0.1:65042
+CoreDNS is running at https://127.0.0.1:65042/api/v1/namespaces/kube-system/services/kube-dns:dns/proxy
+
+To further debug and diagnose cluster problems, use 'kubectl cluster-info dump'.
+
+
+==================== Composants du Control Plane ====================
+
+> kubectl get pods -n kube-system -o wide
+NAME                               READY   STATUS    RESTARTS   AGE     IP             NODE       NOMINATED NODE   READINESS GATES
+coredns-559f6c778d-dzwbk           1/1     Running   0          2m9s    10.244.0.3     minikube   <none>           <none>
+etcd-minikube                      1/1     Running   0          2m15s   192.168.49.2   minikube   <none>           <none>
+kindnet-4rj6k                      1/1     Running   0          2m9s    192.168.49.2   minikube   <none>           <none>
+kube-apiserver-minikube            1/1     Running   0          2m15s   192.168.49.2   minikube   <none>           <none>
+kube-controller-manager-minikube   1/1     Running   0          2m16s   192.168.49.2   minikube   <none>           <none>
+kube-proxy-mcbwn                   1/1     Running   0          2m9s    192.168.49.2   minikube   <none>           <none>
+kube-scheduler-minikube            1/1     Running   0          2m15s   192.168.49.2   minikube   <none>           <none>
+storage-provisioner                1/1     Running   0          2m13s   192.168.49.2   minikube   <none>           <none>
+
+
+==================== Le noeud ====================
+
+> kubectl describe node minikube | findstr /C:"Roles:" /C:"Taints:" /C:"Ready " /C:"Pressure" /C:"cpu:" /C:"memory:" /C:"pods:" /C:"InternalIP" /C:"OS Image" /C:"Container Runtime" /C:"Kubelet Version"
+Roles:              control-plane
+Taints:             <none>
+  MemoryPressure   False   Tue, 29 Dec 2026 13:54:27 +0100   Tue, 29 Dec 2026 13:53:21 +0100   KubeletHasSufficientMemory   kubelet has sufficient memory available
+  DiskPressure     False   Tue, 29 Dec 2026 13:54:27 +0100   Tue, 29 Dec 2026 13:53:21 +0100   KubeletHasNoDiskPressure     kubelet has no disk pressure
+  PIDPressure      False   Tue, 29 Dec 2026 13:54:27 +0100   Tue, 29 Dec 2026 13:53:21 +0100   KubeletHasSufficientPID      kubelet has sufficient PID available
+  Ready            True    Tue, 29 Dec 2026 13:54:27 +0100   Tue, 29 Dec 2026 13:53:58 +0100   KubeletReady                 kubelet is posting ready status
+  InternalIP:  192.168.49.2
+  cpu:                12
+  memory:             7023824Ki
+  pods:               110
+  cpu:                12
+  memory:             7023824Ki
+  pods:               110
+  OS Image:                   Debian GNU/Linux 12 (bookworm)
+  Container Runtime Version:  containerd://2.3.4
+  Kubelet Version:            v1.37.0
+  Normal  NodeHasNoDiskPressure    2m15s  kubelet          Node minikube status is now: NodeHasNoDiskPressure
+  Normal  NodeReady                103s   kubelet          Node minikube status is now: NodeReady
+
+
+> docker ps --filter name=minikube --format "table {{.ID}}\t{{.Image}}\t{{.Status}}\t{{.Names}}"
+CONTAINER ID   IMAGE                    STATUS         NAMES
+e24de4098cdd   kicbase/stable:v0.0.51   Up 2 minutes   minikube
+
+
+> minikube ssh -- "hostname && uname -a"
+minikube
+Linux minikube 6.6.87.2-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Thu Jun  5 18:30:46 UTC 2025 x86_64 GNU/Linux
+
+
+==================== Pod de test ====================
+
+> kubectl run test-pod --image=nginx --restart=Never
+pod/test-pod created
+
+
+> kubectl wait --for=condition=Ready pod/test-pod --timeout=180s
+pod/test-pod condition met
+
+
+> kubectl get pods -o wide
+NAME       READY   STATUS    RESTARTS   AGE   IP           NODE       NOMINATED NODE   READINESS GATES
+test-pod   1/1     Running   0          2s    10.244.0.4   minikube   <none>           <none>
+
+
+> kubectl get events --field-selector involvedObject.name=test-pod --sort-by=.metadata.creationTimestamp
+LAST SEEN   TYPE      REASON             OBJECT         MESSAGE
+2m12s       Warning   FailedScheduling   pod/test-pod   0/1 nodes are available: 1 node(s) had untolerated taint(s). preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.
+107s        Normal    Scheduled          pod/test-pod   Successfully assigned default/test-pod to minikube
+106s        Normal    Pulling            pod/test-pod   Pulling image "nginx"
+84s         Normal    Pulled             pod/test-pod   Successfully pulled image "nginx" in 22.07s (22.07s including waiting). Image size: 64056696 bytes.
+84s         Normal    Created            pod/test-pod   Container created
+84s         Normal    Started            pod/test-pod   Container started
+83s         Normal    Killing            pod/test-pod   Stopping container test-pod
+3s          Normal    Scheduled          pod/test-pod   Successfully assigned default/test-pod to minikube
+2s          Normal    Pulling            pod/test-pod   Pulling image "nginx"
+1s          Normal    Pulled             pod/test-pod   Successfully pulled image "nginx" in 1.211s (1.211s including waiting). Image size: 64056696 bytes.
+1s          Normal    Created            pod/test-pod   Container created
+1s          Normal    Started            pod/test-pod   Container started
+
+
+> kubectl delete pod test-pod
+pod "test-pod" deleted from default namespace
+
+
+> kubectl get pods
+No resources found in default namespace.
+
+TERMINE
